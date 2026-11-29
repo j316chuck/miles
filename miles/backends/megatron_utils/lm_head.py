@@ -13,7 +13,13 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
-from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
+import torch.distributed as dist
+import torch.nn.functional as F
+from megatron.core.tensor_parallel.mappings import (
+    copy_to_tensor_model_parallel_region,
+    gather_from_sequence_parallel_region,
+    reduce_from_tensor_model_parallel_region,
+)
 from megatron.core.utils import unwrap_model
 
 from miles.backends.megatron_utils.megatron_config import ACTOR_ROLE
@@ -26,6 +32,37 @@ class LMHeadContext:
     output_layer: torch.nn.Module | None = None
     output_weight: torch.Tensor | None = None  # the shared embedding when tied; None: the layer's own weight
     scale_logits: Callable[[torch.Tensor], torch.Tensor] | None = None  # GPTModel's MuP output scaling
+    output_adapter: torch.nn.Module | None = None
+
+    def project_candidates(self, hidden_rows: torch.Tensor, candidate_ids: torch.Tensor) -> torch.Tensor:
+        """Project answer rows onto the allowed vocabulary, including the one active native LoRA slot."""
+        layer = self.output_layer
+        if layer.bias is not None:
+            raise ValueError("restricted_answer_head requires a bias-free output layer")
+        weight = self.output_weight if self.output_weight is not None else layer.weight
+        group = layer.tp_group
+        rank = dist.get_rank(group) if group is not None else 0
+        width = weight.size(0)
+        local_ids = candidate_ids - rank * width
+        owned = (local_ids >= 0) & (local_ids < width)
+        local_ids = local_ids.clamp(0, width - 1)
+        hidden_rows = copy_to_tensor_model_parallel_region(hidden_rows, group=group)
+        local_logits = F.linear(hidden_rows, weight.index_select(0, local_ids))
+        if self.output_adapter is not None:
+            from miles.backends.megatron_utils.lora.native.modules.linear import NativeMultiLoRAAdapter
+
+            adapter = self.output_adapter
+            if not isinstance(adapter, NativeMultiLoRAAdapter) or len(adapter.adapters) != 1:
+                raise ValueError("restricted_answer_head supports exactly one native LoRA slot")
+            head = adapter.adapters[0]
+            if head.context.lora.dropout:
+                raise ValueError("restricted_answer_head requires zero output-head LoRA dropout")
+            adapter_input = hidden_rows / head.mup if head.mup else hidden_rows
+            delta = F.linear(F.linear(adapter_input, head.head_A), head.head_B.index_select(0, local_ids))
+            local_logits = local_logits + delta * (adapter.lora_alphas_by_slot[0] / adapter.lora_ranks_by_slot[0])
+        local_logits = local_logits * owned.to(local_logits.dtype)
+        logits = reduce_from_tensor_model_parallel_region(local_logits, group=group)
+        return self.scale_logits(logits) if self.scale_logits is not None else logits
 
     def project(self, hidden_rows: torch.Tensor) -> torch.Tensor:
         """``[n, h]`` rows, whole on every TP rank, to this rank's ``[n, V / TP]`` logits; called once per tile
@@ -88,6 +125,19 @@ def lm_head_forward_kwargs(
     if args.log_probs_backend != "fused_lm_head" or model_chunks[0].role != ACTOR_ROLE:
         return {}, None
     context = LMHeadContext()
+    return {"output_processor": hidden_states_output_processor, "output_processor_context": context}, context
+
+
+def restricted_answer_head_forward_kwargs(args: Any, model_chunks: Sequence[torch.nn.Module]):
+    """Select the existing hidden-state hook for the single-slot restricted Tinker loss."""
+    if args.log_probs_backend != "torch" or args.qkv_format != "thd" or args.backend.context_parallel_size != 1:
+        raise ValueError("restricted_answer_head requires torch log-probs, packed THD, and CP=1")
+    if args.backend.mtp_num_layers or args.multi_lora_n_adapters != 1 or args.megatron_to_hf_mode != "raw":
+        raise ValueError("restricted_answer_head requires MTP off and one raw native LoRA slot")
+    output_adapter = getattr(unwrap_model(model_chunks[-1]), "lora_lm_head_adapter", None)
+    if output_adapter is None:
+        raise ValueError("restricted_answer_head requires native LoRA on the output head")
+    context = LMHeadContext(output_adapter=output_adapter)
     return {"output_processor": hidden_states_output_processor, "output_processor_context": context}, context
 
 

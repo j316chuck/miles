@@ -922,6 +922,8 @@ def validate_miles_ext_kernels_args(args) -> None:
 
 def validate_log_probs_backend_args(args) -> None:
     """Reject settings the fused log-prob ops do not cover, at startup rather than mid-run."""
+    if getattr(args, "restricted_answer_head", False):
+        _validate_restricted_answer_head_args(args)
     backend = args.log_probs_backend
     if backend not in ("fused", "fused_lm_head"):
         return
@@ -944,6 +946,17 @@ def validate_log_probs_backend_args(args) -> None:
         )
     if backend == "fused_lm_head":
         _validate_fused_lm_head_args(args)
+
+
+def _validate_restricted_answer_head_args(args) -> None:
+    if args.train_backend != "megatron" or args.log_probs_backend != "torch":
+        raise ValueError("--restricted-answer-head requires Megatron and --log-probs-backend torch")
+    if args.qkv_format != "thd" or args.context_parallel_size != 1:
+        raise ValueError("--restricted-answer-head requires packed THD and context parallel size 1")
+    if args.multi_lora_n_adapters != 1 or args.megatron_to_hf_mode != "raw":
+        raise ValueError("--restricted-answer-head requires one raw native LoRA slot")
+    if args.enable_mtp_training or args.overlap_moe_expert_parallel_comm or args.defer_embedding_wgrad_compute:
+        raise ValueError("--restricted-answer-head requires MTP, combined 1F1B, and deferred embedding wgrad disabled")
 
 
 def _validate_fused_lm_head_args(args) -> None:

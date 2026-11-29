@@ -1348,6 +1348,25 @@ def test_fused_lm_head_backend_accepts_policy_and_sft_losses_on_megatron(loss_ty
     validate_log_probs_backend_args(_fused_lm_head_args(["--loss-type", loss_type, "--train-backend", "megatron"]))
 
 
+@pytest.mark.parametrize(
+    ("override", "message"),
+    [
+        ({"train_backend": "fsdp"}, "requires Megatron"),
+        ({"overlap_moe_expert_parallel_comm": True}, "requires MTP, combined 1F1B"),
+        ({"defer_embedding_wgrad_compute": True}, "requires MTP, combined 1F1B"),
+    ],
+)
+def test_restricted_answer_head_rejects_unsupported_training_path(override, message):
+    args = _fused_lm_head_args(["--train-backend", "megatron", "--multi-lora-n-adapters", "1"])
+    args.log_probs_backend = "torch"
+    args.restricted_answer_head = True
+    args.context_parallel_size = 1
+    for name, value in override.items():
+        setattr(args, name, value)
+    with pytest.raises(ValueError, match=message):
+        validate_log_probs_backend_args(args)
+
+
 @pytest.mark.parametrize("mtp_training", [False, True])
 def test_fused_lm_head_backend_warns_once_that_mtp_heads_keep_their_logits(mtp_training, caplog):
     extra = ["--train-backend", "megatron"] + (["--enable-mtp-training"] if mtp_training else [])

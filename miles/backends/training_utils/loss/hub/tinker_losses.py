@@ -191,22 +191,29 @@ def restricted_cross_entropy_loss_function(
     chosen_logprobs = logits.new_zeros(len(response_lengths), dtype=torch.float32)
     if answer_rows:
         sample_indices = torch.tensor([sample for sample, _, _ in local_answers], device=logits.device)
-        selected_ids = torch.cat(
-            (
-                torch.tensor(answer_targets, device=logits.device).unsqueeze(1),
-                candidates.unsqueeze(0).expand(len(answer_rows), -1),
-            ),
-            dim=1,
-        )
-        parallel = get_parallel_state()
-        scored, _ = selected_log_probs_and_entropy(
-            torch.stack(answer_rows),
-            selected_ids,
-            group=parallel.tp.group if parallel.tp.size > 1 else None,
-            vocab_size=args.backend.vocab_size if args.train_backend == "megatron" else None,
-            temperature=1.0,
-            sampling_support=True,
-        )
+        if getattr(args, "restricted_answer_head", False):
+            projected = batch["lm_head"].project_candidates(torch.stack(answer_rows), candidates)
+            candidate_logprobs = projected.float().log_softmax(-1)
+            chosen = torch.tensor(answer_targets, device=logits.device)
+            chosen_index = (candidates.unsqueeze(0) == chosen.unsqueeze(1)).int().argmax(-1, keepdim=True)
+            scored = torch.cat((candidate_logprobs.gather(1, chosen_index), candidate_logprobs), dim=1)
+        else:
+            selected_ids = torch.cat(
+                (
+                    torch.tensor(answer_targets, device=logits.device).unsqueeze(1),
+                    candidates.unsqueeze(0).expand(len(answer_rows), -1),
+                ),
+                dim=1,
+            )
+            parallel = get_parallel_state()
+            scored, _ = selected_log_probs_and_entropy(
+                torch.stack(answer_rows),
+                selected_ids,
+                group=parallel.tp.group if parallel.tp.size > 1 else None,
+                vocab_size=args.backend.vocab_size if args.train_backend == "megatron" else None,
+                temperature=1.0,
+                sampling_support=True,
+            )
         weights = torch.as_tensor(
             np.asarray([batch["loss_weights"][sample] for sample, _, _ in local_answers]),
             dtype=scored.dtype,
@@ -226,7 +233,9 @@ def restricted_cross_entropy_loss_function(
     for sample, (length, position) in enumerate(zip(batch["response_lengths"], batch["answer_position"], strict=True)):
         logprobs = torch.zeros(length)
         logprobs[int(position[0])] = chosen_cpu[sample]
-        outputs.append({"sample_index": batch["sample_indices"][sample], "loss": losses_cpu[sample], "logprobs": logprobs})
+        outputs.append(
+            {"sample_index": batch["sample_indices"][sample], "loss": losses_cpu[sample], "logprobs": logprobs}
+        )
     return raw_loss / float(config["global_batch_size"]), {"loss": raw_loss.detach(), "per_datum": outputs}
 
 

@@ -185,6 +185,10 @@ class TrainConfig(BaseConfig):
             ),
         ),
     ] = "torch"
+    restricted_answer_head: A[
+        bool,
+        Arg(help="Project only the 128 allowed answer tokens for restricted_cross_entropy on Megatron."),
+    ] = False
     log_probs_chunk_size: A[int, Arg(help="Chunk size to compute log probs to save memory")] = -1
     indep_dp: A[
         bool,

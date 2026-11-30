@@ -24,7 +24,11 @@ from megatron.core.utils import get_model_config
 from megatron.training.training import get_model
 
 from miles.backends.megatron_utils.ft.indep_dp import allreduce_grads_and_losses_across_replicas
-from miles.backends.megatron_utils.lm_head import check_model_takes_output_processor, lm_head_forward_kwargs
+from miles.backends.megatron_utils.lm_head import (
+    check_model_takes_output_processor,
+    lm_head_forward_kwargs,
+    restricted_answer_head_forward_kwargs,
+)
 from miles.backends.megatron_utils.local_weight_checksum import dump_local_weight_checksums
 from miles.backends.megatron_utils.lora.native import wrap_model_provider_with_lora
 from miles.backends.megatron_utils.optimizer_state_reset import reset_optimizer_states
@@ -534,7 +538,10 @@ def run_forward_backward_pass(
         for m in all_replay_managers:
             m.stage = "replay_forward"
 
-        lm_head_kwargs, lm_head = lm_head_forward_kwargs(args, model_chunks)
+        if args.restricted_answer_head and batch["loss_fn"] == "restricted_cross_entropy":
+            lm_head_kwargs, lm_head = restricted_answer_head_forward_kwargs(args, model_chunks)
+        else:
+            lm_head_kwargs, lm_head = lm_head_forward_kwargs(args, model_chunks)
         if return_schedule_plan:
             assert not args.enable_mtp_training, "MTP training should not be enabled when using combined 1f1b"
             assert lm_head is None, "--log-probs-backend fused_lm_head is not supported with combined 1f1b"
@@ -1039,7 +1046,7 @@ def build_model_and_optimizer(
 ) -> tuple[list[DDP], MegatronOptimizer | None, OptimizerParamScheduler | None]:
     model, optimizer, opt_param_scheduler = setup_model_and_optimizer(args, role)
     model[0].role = role
-    if args.log_probs_backend == "fused_lm_head":
+    if args.log_probs_backend == "fused_lm_head" or args.restricted_answer_head:
         check_model_takes_output_processor(model)
     clear_memory()
     return model, optimizer, opt_param_scheduler
